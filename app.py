@@ -1,128 +1,104 @@
+"""Streamlit front end for Chat with PDFs (RAG over multiple documents)."""
+
 import streamlit as st
-from PyPDF2 import PdfReader
-from langchain.text_splitter import CharacterTextSplitter
-from langchain_community.embeddings import SentenceTransformerEmbeddings
-from langchain_community.vectorstores import FAISS
-from langchain.memory import ConversationBufferMemory
-from langchain.chains import create_retrieval_chain  # Deprecated, use with caution
-from langchain.chains.combine_documents import create_stuff_documents_chain
-from langchain_community.llms import HuggingFaceHub  # Deprecated
-from langchain import hub
 from dotenv import load_dotenv
-#from InstructorEmbedding import INSTRUCTOR
 
-# Define the required templates and CSS
-css = """
-<style>
-    body {
-        background-color: #f5f5f5;
-        font-family: Arial, sans-serif;
-    }
-    .stButton>button {
-        color: white;
-        background-color: #4CAF50;
-        border: none;
-        padding: 10px 20px;
-        text-align: center;
-        text-decoration: none;
-        display: inline-block;
-        font-size: 16px;
-        margin: 4px 2px;
-        cursor: pointer;
-    }
-</style>
-"""
+import rag
 
-bot_template = """
-<div style="background-color:#d1ffd6; border-radius: 5px; padding: 10px; margin: 10px 0;">
-    <strong>Bot:</strong> {{MSG}}
-</div>
-"""
+load_dotenv()
+st.set_page_config(page_title="Chat with multiple PDFs", page_icon="📚", layout="wide")
 
-user_template = """
-<div style="background-color:#d6eaff; border-radius: 5px; padding: 10px; margin: 10px 0;">
-    <strong>You:</strong> {{MSG}}
-</div>
-"""
 
-# Function to extract text from PDFs
-def get_pdf_text(pdf_docs):
-    text = ""
-    for pdf in pdf_docs:
-        pdf_reader = PdfReader(pdf)
-        for page in pdf_reader.pages:
-            text += page.extract_text()
-    return text
+@st.cache_resource(show_spinner="Loading embedding model…")
+def get_encoder(model_name: str):
+    # Caching the encoder avoids reloading it on every Streamlit rerun.
+    from sentence_transformers import SentenceTransformer
 
-# Function to split text into chunks
-def get_text_chunks(text):
-    text_splitter = CharacterTextSplitter(
-        separator="\n",
-        chunk_size=1000,
-        chunk_overlap=200,
-        length_function=len
-    )
-    chunks = text_splitter.split_text(text)
-    return chunks
+    return SentenceTransformer(model_name)
 
-# Create vectorstore
-def get_vectorstore(text_chunks):
-    embeddings = SentenceTransformerEmbeddings(model_name="paraphrase-MiniLM-L6-v2")
-    vectorstore = FAISS.from_texts(texts=text_chunks, embedding=embeddings)
-    return vectorstore
 
-# Set up the conversation chain
-def get_conversation_chain(vectorstore):
-    llm = HuggingFaceHub(repo_id="google/flan-t5-large", model_kwargs={"temperature": 0.5, "max_length": 512})
-    retrieval_qa_chat_prompt = hub.pull("langchain-ai/retrieval-qa-chat")
-    combine_docs_chain = create_stuff_documents_chain(llm, retrieval_qa_chat_prompt)
-    retrieval_chain = create_retrieval_chain(vectorstore.as_retriever(), combine_docs_chain)
-    return retrieval_chain
+@st.cache_resource(show_spinner="Loading language model…")
+def get_generator(backend: str, model_id: str) -> rag.Generator:
+    return rag.Generator(backend=backend, model_id=model_id)
 
-# Handle user input
-def handle_userinput(user_question):
-    if st.session_state.conversation is None:
-        st.warning("Please upload and process PDFs before asking questions.")
-        return
 
-    response = st.session_state.conversation.invoke({"input": user_question})
-    st.session_state.chat_history.append(("Human", user_question))
-    st.session_state.chat_history.append(("AI", response['answer']))
+def build_index(files, chunk_size: int, overlap: int) -> tuple[rag.VectorIndex, int, int]:
+    pages = []
+    for f in files:
+        pages.extend(rag.extract_pages(f, f.name))
+    chunks = rag.split_pages(pages, chunk_size=chunk_size, chunk_overlap=overlap)
 
-    for role, message in st.session_state.chat_history:
-        if role == "Human":
-            st.write(user_template.replace("{{MSG}}", message), unsafe_allow_html=True)
+    index = rag.VectorIndex(encoder=get_encoder(rag.DEFAULT_EMBEDDING_MODEL))
+    index.add(chunks)
+    return index, len(pages), len(chunks)
+
+
+# ------------------------------- session state ------------------------------ #
+st.session_state.setdefault("index", None)
+st.session_state.setdefault("messages", [])
+
+# ---------------------------------- sidebar --------------------------------- #
+with st.sidebar:
+    st.header("📄 Your documents")
+    files = st.file_uploader("Upload one or more PDFs", type="pdf", accept_multiple_files=True)
+
+    with st.expander("Settings"):
+        backend = st.radio(
+            "LLM backend",
+            ["api", "local"],
+            index=0 if rag.DEFAULT_LLM_BACKEND == "api" else 1,
+            help="api = Hugging Face Inference API (needs HUGGINGFACEHUB_API_TOKEN); "
+            "local = run Flan-T5 on your machine.",
+        )
+        default_model = rag.DEFAULT_API_MODEL if backend == "api" else rag.DEFAULT_LOCAL_MODEL
+        model_id = st.text_input("Model", value=default_model)
+        chunk_size = st.slider("Chunk size (characters)", 300, 2000, 1000, 100)
+        overlap = st.slider("Chunk overlap", 0, 400, 150, 50)
+        top_k = st.slider("Chunks retrieved per question (k)", 1, 10, 4)
+
+    if st.button("Process", type="primary", disabled=not files):
+        with st.spinner("Reading, chunking and embedding…"):
+            index, n_pages, n_chunks = build_index(files, chunk_size, overlap)
+        if n_chunks == 0:
+            st.error("No text found. Scanned PDFs need OCR first.")
         else:
-            st.write(bot_template.replace("{{MSG}}", message), unsafe_allow_html=True)
+            st.session_state.index = index
+            st.session_state.messages = []
+            st.success(f"Indexed {len(files)} file(s): {n_pages} pages → {n_chunks} chunks.")
 
-# Main function to run the app
-def main():
-    load_dotenv()
+    if st.button("Clear chat"):
+        st.session_state.messages = []
 
-    st.set_page_config(page_title="Chat with multiple PDFs", page_icon=":books:")
-    st.write(css, unsafe_allow_html=True)
+# ----------------------------------- chat ----------------------------------- #
+st.title("📚 Chat with multiple PDFs")
+st.caption("Retrieval-augmented generation with sentence-transformers, FAISS and Hugging Face.")
 
-    if "conversation" not in st.session_state:
-        st.session_state.conversation = None
-    if "chat_history" not in st.session_state:
-        st.session_state.chat_history = []
+for msg in st.session_state.messages:
+    with st.chat_message(msg["role"]):
+        st.markdown(msg["content"])
 
-    st.header("Chat with multiple PDFs :books:")
-    user_question = st.text_input("Ask a question about your documents:")
-    if user_question:
-        handle_userinput(user_question)
+question = st.chat_input("Ask a question about your documents")
+if question:
+    if st.session_state.index is None:
+        st.warning("Upload PDFs and click **Process** first.")
+        st.stop()
 
-    with st.sidebar:
-        st.subheader("Your documents")
-        pdf_docs = st.file_uploader("Upload your PDFs here and Click on process", accept_multiple_files=True)
+    st.session_state.messages.append({"role": "user", "content": question})
+    with st.chat_message("user"):
+        st.markdown(question)
 
-        if st.button("Process"):
-            with st.spinner("Processing"):
-                raw_text = get_pdf_text(pdf_docs)
-                text_chunks = get_text_chunks(raw_text)
-                vectorstore = get_vectorstore(text_chunks)
-                st.session_state.conversation = get_conversation_chain(vectorstore)
-                st.success("Processing complete! You can now ask questions about your documents.")
+    with st.chat_message("assistant"):
+        try:
+            with st.spinner("Thinking…"):
+                generator = get_generator(backend, model_id)
+                result = rag.answer_question(question, st.session_state.index, generator, k=top_k)
+        except Exception as exc:  # surface API / model errors in the UI
+            st.error(f"Could not generate an answer: {exc}")
+            st.stop()
+        st.markdown(result.text)
+        with st.expander("Sources"):
+            for chunk, score in result.sources:
+                st.markdown(f"**{chunk.citation}** · similarity {score:.2f}")
+                st.caption(chunk.text[:400] + ("…" if len(chunk.text) > 400 else ""))
 
-if __name__ == '__main__':
-    main()
+    st.session_state.messages.append({"role": "assistant", "content": result.text})
