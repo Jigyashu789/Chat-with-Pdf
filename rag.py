@@ -9,8 +9,8 @@ unit-tested without downloading models.
 from __future__ import annotations
 
 import os
-from dataclasses import dataclass, field
 from collections.abc import Iterable
+from dataclasses import dataclass, field
 from typing import BinaryIO
 
 DEFAULT_EMBEDDING_MODEL = os.getenv(
