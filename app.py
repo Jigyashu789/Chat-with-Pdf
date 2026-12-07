@@ -92,7 +92,7 @@ if question:
             with st.spinner("Thinking…"):
                 generator = get_generator(backend, model_id)
                 result = rag.answer_question(question, st.session_state.index, generator, k=top_k)
-        except Exception as exc:  # surface API / model errors in the UI
+        except Exception as exc:  # noqa: BLE001 - show any API / model error in the UI
             st.error(f"Could not generate an answer: {exc}")
             st.stop()
         st.markdown(result.text)
